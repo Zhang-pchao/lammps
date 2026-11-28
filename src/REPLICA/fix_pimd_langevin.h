@@ -36,7 +36,7 @@ class FixPIMDLangevin : public Fix, public PIMDBiasInterface {
   enum { ISO, ANISO, TRICLINIC };
   enum { PILE_L };
   enum { MTTK, BZP };
-  enum { NVE, NVT, NPH, NPT };
+  enum { NVE, NVT, NPH, NPT, NVT_CC };
   enum { SINGLE_PROC, MULTI_PROC };
 
   int setmask() override;
@@ -85,7 +85,7 @@ class FixPIMDLangevin : public Fix, public PIMDBiasInterface {
   int thermostat;          // NHC or PILE_L
   int barostat;            // BZP
   int integrator;          // obabo or baoab
-  int ensemble;            // nve or nvt or nph or npt
+  int ensemble;            // integration ensemble
   int mapflag;             // should be 1 if number of beads > 1
   int removecomflag;
   double masstotal;

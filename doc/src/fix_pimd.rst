@@ -43,7 +43,7 @@ Syntax
      *keywords* = *method* or *integrator* or *ensemble* or *fmmode* or *fmass* or *scale* or *sp* or *temp* or *thermostat* or *tau* or *iso* or *aniso* or *barostat* or *taup* or *fixcom* or *esynch*
      *method* value = *nmpimd* (default) or *pimd*
      *integrator* value = *obabo* or *baoab*
-     *ensemble* value = *nvt* or *nve* or *nph* or *npt*
+     *ensemble* value = *nvt* or *nve* or *nph* or *npt* or *nvt-cc*
      *fmmode* value = *physical* or *normal*
      *fmass* value = scaling factor on mass
      *sp* value = scaling factor on Planck constant
@@ -287,6 +287,20 @@ ensemble is it going to sample. The value can be *nve* (microcanonical),
 *nvt* (canonical), *nph* (isoenthalpic), and *npt*
 (isothermal-isobaric).  Fix *pimd/langevin/bosonic* currently does not
 support *ensemble* other than *nve*, *nvt*.
+
+.. versionadded:: TBD
+   The *nvt-cc* ensemble for *pimd/langevin*.
+
+With *method nmpimd*, *ensemble nvt-cc* holds the Cartesian ring-polymer
+centroid of each integrated atom fixed at its initial value.  The internal
+normal modes are thermostatted at the same settings as for *nvt*.  Initialize
+the bead coordinates and image flags in consistent periodic images.  The
+centroid velocity is projected out at setup, including when starting from a
+restart; the *fixcom* setting is then redundant.  For a fixed periodic cell
+and a physical potential on each bead, averaging the physical bead forces
+over beads and equilibrated internal configurations estimates the force on
+the constrained centroid.  The usual unconstrained kinetic and pressure
+estimators require separate interpretation in this ensemble.
 
 The keyword *temp* specifies temperature parameter for fix styles
 *pimd/nvt* and *pimd/langevin*. It should read a positive floating-point

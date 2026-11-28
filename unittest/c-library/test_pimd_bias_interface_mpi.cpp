@@ -936,3 +936,29 @@ TEST_F(PIMDBiasMPI, free_internal_mode_uses_fictitious_mass)
         }
     }
 }
+
+TEST_F(PIMDBiasMPI, fixed_atomic_centroids_retain_the_physical_mean_force)
+{
+    lammps_command(handle, "fix physical all addforce 1 -0.5 0.25");
+    const std::array<double, 3> applied = {1.0, -0.5, 0.25};
+    for (const char *integrator : {"obabo", "baoab"}) {
+        SCOPED_TRACE(integrator);
+        lammps_command(handle, "velocity all set 1 2 3");
+        const auto initial = state();
+        std::string command = std::string("fix dyn all pimd/langevin method nmpimd ensemble nvt-cc ")
+                              + "integrator " + integrator + " temp 1 thermostat PILE_L 1234";
+        lammps_command(handle, command.c_str());
+        lammps_command(handle, "run 10 post no");
+        ASSERT_EQ(lammps_has_error(handle), 0);
+        const auto final = state();
+        double internal_displacement = 0.0;
+        for (int d = 0; d < 6; ++d) {
+            EXPECT_NEAR(final[d] + final[18 + d], initial[d] + initial[18 + d], 1.0e-10);
+            EXPECT_EQ(final[6 + d], 0.0);
+            EXPECT_NEAR(final[12 + d] / std::sqrt(2.0), applied[d % 3], 1.0e-12);
+            internal_displacement += std::abs(final[d] - initial[d]);
+        }
+        EXPECT_GT(internal_displacement, 1.0e-5);
+        lammps_command(handle, "unfix dyn");
+    }
+}

@@ -61,6 +61,7 @@ std::map<int, std::string> Barostats{{FixPIMDLangevin::MTTK, "MTTK"},
                                      {FixPIMDLangevin::BZP, "BZP"}};
 std::map<int, std::string> Ensembles{{FixPIMDLangevin::NVE, "NVE"},
                                      {FixPIMDLangevin::NVT, "NVT"},
+                                     {FixPIMDLangevin::NVT_CC, "NVT-CC"},
                                      {FixPIMDLangevin::NPH, "NPH"},
                                      {FixPIMDLangevin::NPT, "NPT"}};
 }    // namespace
@@ -155,8 +156,8 @@ FixPIMDLangevin::FixPIMDLangevin(LAMMPS *lmp, int narg, char **arg) :
         ensemble = NVE;
         tstat_flag = 0;
         pstat_flag = 0;
-      } else if (strcmp(arg[i + 1], "nvt") == 0) {
-        ensemble = NVT;
+      } else if ((strcmp(arg[i + 1], "nvt") == 0) || (strcmp(arg[i + 1], "nvt-cc") == 0)) {
+        ensemble = (strcmp(arg[i + 1], "nvt") == 0) ? NVT : NVT_CC;
         tstat_flag = 1;
         pstat_flag = 0;
       } else if (strcmp(arg[i + 1], "nph") == 0) {
@@ -169,7 +170,7 @@ FixPIMDLangevin::FixPIMDLangevin(LAMMPS *lmp, int narg, char **arg) :
         pstat_flag = 1;
       } else
         error->universe_all(FLERR,
-                            fmt::format("Unknown ensemble parameter for fix {}. Only nve, nvt, "
+                            fmt::format("Unknown ensemble parameter for fix {}. Only nve, nvt, nvt-cc, "
                                         "nph, and npt ensembles are supported!",
                                         style));
     } else if (strcmp(arg[i], "fmass") == 0) {
@@ -256,6 +257,12 @@ FixPIMDLangevin::FixPIMDLangevin(LAMMPS *lmp, int narg, char **arg) :
     } else if (strcmp(arg[i], "") != 0) {
       error->universe_all(FLERR, fmt::format("Unknown keyword {} for fix {}", arg[i], style));
     }
+  }
+
+  if (ensemble == NVT_CC) {
+    if (method != NMPIMD)
+      error->universe_all(FLERR, "Fix pimd/langevin ensemble nvt-cc requires method nmpimd");
+    removecomflag = 0;  // all centroid velocities are already constrained
   }
 
   if (pstat_flag && !pdim)
@@ -489,6 +496,14 @@ void FixPIMDLangevin::init()
 
 void FixPIMDLangevin::setup(int vflag)
 {
+  // Velocities live in normal-mode partitions. Project the initial or restarted
+  // zero mode; its physical force is still needed for the conditional mean.
+  if ((ensemble == NVT_CC) && (universe->iworld == 0)) {
+    for (int i = 0; i < atom->nlocal; ++i)
+      if (atom->mask[i] & groupbit)
+        atom->v[i][0] = atom->v[i][1] = atom->v[i][2] = 0.0;
+  }
+
   int nlocal = atom->nlocal;
   double **x = atom->x;
   imageint *image = atom->image;
@@ -807,6 +822,8 @@ void FixPIMDLangevin::collect_xc()
 
 void FixPIMDLangevin::b_step()
 {
+  if ((ensemble == NVT_CC) && (universe->iworld == 0)) return;
+
   // used for both NMPIMD and PIMD
   // For NMPIMD, force only includes the contribution of external potential.
   // For PIMD, force includes the contributions of external potential and spring force.
@@ -830,6 +847,8 @@ void FixPIMDLangevin::b_step()
 
 void FixPIMDLangevin::qc_step()
 {
+  if (ensemble == NVT_CC) return;
+
   // used for NMPIMD
   // evolve the centroid mode
   int nlocal = atom->nlocal;
@@ -1143,6 +1162,8 @@ void FixPIMDLangevin::langevin_init()
 
 void FixPIMDLangevin::o_step()
 {
+  if ((ensemble == NVT_CC) && (universe->iworld == 0)) return;
+
   int nlocal = atom->nlocal;
   int *mask = atom->mask;
   int *type = atom->type;
