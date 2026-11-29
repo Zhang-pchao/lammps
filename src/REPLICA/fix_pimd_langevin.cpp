@@ -34,6 +34,7 @@
 #include "universe.h"
 #include "update.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -259,6 +260,7 @@ bool FixPIMDLangevin::parse_keyword(int narg, char **arg, int &i)
 
 FixPIMDLangevin::~FixPIMDLangevin()
 {
+  if (bias_registration) bias_registration->owner = nullptr;
   delete random;
   delete[] tau_k;
   delete[] c1_k;
@@ -276,6 +278,7 @@ void FixPIMDLangevin::setup_subclass_state()
 
 void FixPIMDLangevin::b_step()
 {
+  require_force_completion();
   if (pstat_flag) {
     compute_totke();
     compute_p_cv();
@@ -288,6 +291,7 @@ void FixPIMDLangevin::b_step()
 
 void FixPIMDLangevin::end_of_step()
 {
+  require_force_completion();
   FixPIMDNVE::end_of_step();
   if (pstat_flag) compute_totenthalpy();
 }
@@ -472,9 +476,11 @@ void FixPIMDLangevin::langevin_init()
     std::string out = "Initializing PI Langevin equation thermostat...\n";
     out += "  Bead ID    |    omega    |    tau    |    c1    |    c2\n";
     if (method == NMPIMD) {
-      tau_k = new double[np];
-      c1_k = new double[np];
-      c2_k = new double[np];
+      if (!tau_k) {
+        tau_k = new double[np];
+        c1_k = new double[np];
+        c2_k = new double[np];
+      }
       tau_k[0] = tau;
       c1_k[0] = c1;
       c2_k[0] = c2;
@@ -671,4 +677,311 @@ int FixPIMDLangevin::unpack_base_restart(const double *list)
   int n = 0;
   for (int i = 0; i < 6; i++) vw[i] = list[n++];
   return n;
+}
+
+int FixPIMDLangevin::setmask()
+{
+  return FixPIMDNVE::setmask() | POST_RUN;
+}
+
+void FixPIMDLangevin::init()
+{
+  if (bias_registration) {
+    if (atom->natoms != ntotal) error->all(FLERR, "External PIMD bias requires a fixed atom count");
+    validate_partition_topology();
+  }
+  FixPIMDNVE::init();
+}
+
+void FixPIMDLangevin::post_force(int vflag)
+{
+  if (!bias_registration) {
+    FixPIMDNVE::post_force(vflag);
+    return;
+  }
+  if (atom->natoms != ntotal) error->all(FLERR, "External PIMD bias requires a fixed atom count");
+  for (double &value : bias_registration->adapter->virial) value = 0.0;
+  compute_physical_estimators();
+  bias_pending = true;
+  force_ready = false;
+  ++bias_generation;
+}
+
+void FixPIMDLangevin::validate_partition_topology()
+{
+  int min_ranks, max_ranks;
+  MPI_Allreduce(&comm->nprocs, &min_ranks, 1, MPI_INT, MPI_MIN, universe->uworld);
+  MPI_Allreduce(&comm->nprocs, &max_ranks, 1, MPI_INT, MPI_MAX, universe->uworld);
+  if (min_ranks != max_ranks)
+    error->all(FLERR, "External PIMD bias requires equal MPI ranks per partition");
+  if (!atom->mass || atom->rmass_flag)
+    error->all(FLERR, "External PIMD bias requires masses defined by atom type");
+  bigint min_natoms, max_natoms;
+  MPI_Allreduce(&atom->natoms, &min_natoms, 1, MPI_LMP_BIGINT, MPI_MIN, universe->uworld);
+  MPI_Allreduce(&atom->natoms, &max_natoms, 1, MPI_LMP_BIGINT, MPI_MAX, universe->uworld);
+  if (min_natoms != max_natoms)
+    error->all(FLERR,
+               fmt::format("Fix {} requires the same number of atoms in every partition", style));
+
+  double cell[9] = {domain->boxlo[0], domain->boxlo[1], domain->boxlo[2],
+                    domain->boxhi[0], domain->boxhi[1], domain->boxhi[2],
+                    domain->xy,       domain->xz,       domain->yz};
+  double min_cell[9], max_cell[9];
+  MPI_Allreduce(cell, min_cell, 9, MPI_DOUBLE, MPI_MIN, universe->uworld);
+  MPI_Allreduce(cell, max_cell, 9, MPI_DOUBLE, MPI_MAX, universe->uworld);
+  int cell_mismatch = 0;
+  for (int i = 0; i < 9; i++)
+    if (min_cell[i] != max_cell[i]) cell_mismatch = 1;
+
+  int cell_flags[8] = {domain->triclinic,      domain->triclinic_general, domain->boundary[0][0],
+                       domain->boundary[0][1], domain->boundary[1][0],    domain->boundary[1][1],
+                       domain->boundary[2][0], domain->boundary[2][1]};
+  int min_flags[8], max_flags[8];
+  MPI_Allreduce(cell_flags, min_flags, 8, MPI_INT, MPI_MIN, universe->uworld);
+  MPI_Allreduce(cell_flags, max_flags, 8, MPI_INT, MPI_MAX, universe->uworld);
+  for (int i = 0; i < 8; i++)
+    if (min_flags[i] != max_flags[i]) cell_mismatch = 1;
+  if (cell_mismatch)
+    error->all(FLERR,
+               fmt::format("Fix {} requires the same simulation cell in every partition", style));
+
+  int min_ntypes, max_ntypes;
+  MPI_Allreduce(&atom->ntypes, &min_ntypes, 1, MPI_INT, MPI_MIN, universe->uworld);
+  MPI_Allreduce(&atom->ntypes, &max_ntypes, 1, MPI_INT, MPI_MAX, universe->uworld);
+  if (min_ntypes != max_ntypes)
+    error->all(FLERR,
+               fmt::format("Fix {} requires the same atom masses in every partition", style));
+
+  std::vector<double> min_mass(atom->ntypes), max_mass(atom->ntypes);
+  MPI_Allreduce(atom->mass + 1, min_mass.data(), atom->ntypes, MPI_DOUBLE, MPI_MIN,
+                universe->uworld);
+  MPI_Allreduce(atom->mass + 1, max_mass.data(), atom->ntypes, MPI_DOUBLE, MPI_MAX,
+                universe->uworld);
+  for (int i = 0; i < atom->ntypes; i++)
+    if (min_mass[i] != max_mass[i])
+      error->all(FLERR,
+                 fmt::format("Fix {} requires the same atom masses in every partition", style));
+
+  if (atom->map_style == Atom::MAP_NONE)
+    error->all(FLERR, fmt::format("Fix {} requires an atom map, see atom_modify", style));
+  if (atom->tag_consecutive() == 0)
+    error->all(FLERR, "Atom IDs must be consecutive for fix {}", style);
+  check_atom_consistency();
+}
+
+/* ---------------------------------------------------------------------- */
+
+void FixPIMDLangevin::check_atom_consistency()
+{
+  if (atom->natoms >= MAXSMALLINT)
+    lmp->error->all(FLERR, "Fix {} atom type consistency check supports fewer than {} atoms", style,
+                    MAXSMALLINT);
+  const int natoms = static_cast<int>(atom->natoms);
+
+  std::vector<tagint> tags(natoms);
+  if (universe->iworld == 0) {
+    std::vector<int> counts(comm->nprocs), displacements(comm->nprocs);
+    MPI_Allgather(&atom->nlocal, 1, MPI_INT, counts.data(), 1, MPI_INT, lmp->world);
+    for (int i = 1; i < comm->nprocs; i++) displacements[i] = displacements[i - 1] + counts[i - 1];
+    MPI_Allgatherv(atom->tag, atom->nlocal, MPI_LMP_TAGINT, tags.data(), counts.data(),
+                   displacements.data(), MPI_LMP_TAGINT, lmp->world);
+    std::sort(tags.begin(), tags.end());
+  }
+  MPI_Bcast(tags.data(), natoms, MPI_LMP_TAGINT, 0, universe->uworld);
+
+  std::vector<int> types(natoms, 0), members(natoms, 0);
+  for (int i = 0; i < natoms; i++) {
+    const int index = atom->map(tags[i]);
+    if (index >= 0 && index < atom->nlocal) {
+      types[i] = atom->type[index];
+      members[i] = (atom->mask[index] & groupbit) ? 1 : 0;
+    }
+  }
+  MPI_Allreduce(MPI_IN_PLACE, types.data(), natoms, MPI_INT, MPI_SUM, lmp->world);
+  MPI_Allreduce(MPI_IN_PLACE, members.data(), natoms, MPI_INT, MPI_SUM, lmp->world);
+
+  std::vector<int> reference_types(types);
+  MPI_Bcast(reference_types.data(), natoms, MPI_INT, 0, universe->uworld);
+  int mismatch = (types != reference_types) ? 1 : 0;
+  MPI_Allreduce(MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_MAX, universe->uworld);
+  if (mismatch)
+    lmp->error->all(
+        FLERR, "Fix {} requires the same atom types for every atom ID in every partition", style);
+
+  std::vector<int> reference_members(members);
+  MPI_Bcast(reference_members.data(), natoms, MPI_INT, 0, universe->uworld);
+  mismatch = (members != reference_members) ? 1 : 0;
+  MPI_Allreduce(MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_MAX, universe->uworld);
+  if (mismatch)
+    lmp->error->all(
+        FLERR, "Fix {} requires the same group membership for every atom ID in every partition",
+        style);
+}
+
+/* ---------------------------------------------------------------------- */
+
+std::shared_ptr<PIMDBiasRegistration>
+FixPIMDLangevin::register_bias(Fix *adapter, PIMDBiasMode mode, bool contraction)
+{
+  const auto capabilities = bias_capabilities();
+  const bool supported = mode == PIMDBiasMode::COORDINATE_MEAN ? capabilities.coordinate_mean
+                                                               : capabilities.bead_modes;
+  int settings[2] = {static_cast<int>(mode), contraction ? 1 : 0};
+  int minimum[2], maximum[2];
+  MPI_Allreduce(settings, minimum, 2, MPI_INT, MPI_MIN, universe->uworld);
+  MPI_Allreduce(settings, maximum, 2, MPI_INT, MPI_MAX, universe->uworld);
+  if ((minimum[0] != maximum[0]) || (minimum[1] != maximum[1]))
+    error->all(FLERR, "External PIMD bias settings must match in all partitions");
+  int invalid = !supported ? 1 : 0;
+  if (contraction && !capabilities.contraction) invalid = 2;
+  if (bias_registration &&
+      ((bias_registration->adapter != adapter) || (bias_registration->mode != mode) ||
+       (bias_registration->contraction != contraction)))
+    invalid = 3;
+  MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, universe->uworld);
+  if (invalid == 3)
+    error->all(FLERR, "Fix {} already has a different external bias registration", style);
+  if (invalid == 2)
+    error->all(FLERR, "Fix {} external bias contraction requires a supported PIMD ensemble", style);
+  if (invalid == 1)
+    error->all(FLERR, "Fix {} does not support the requested external PIMD bias mode", style);
+
+  // Publish a token only after validation, so a failed init leaves no registration.
+  validate_partition_topology();
+  if (pstat_flag && domain->triclinic)
+    error->all(FLERR, "External PIMD bias with pressure control requires an orthogonal cell");
+  if (pstat_flag && barostat != BZP)
+    error->all(FLERR, "External PIMD bias with pressure control requires barostat BZP");
+  for (const auto &fix : modify->get_fix_list())
+    if ((fix != this) && fix->box_change)
+      error->all(FLERR, "External PIMD bias cannot be combined with another cell-changing fix");
+  validate_bias_order(adapter);
+  if (!bias_registration) {
+    bias_registration = std::make_shared<PIMDBiasRegistration>();
+    bias_registration->owner = this;
+    bias_registration->adapter = adapter;
+    bias_registration->mode = mode;
+    bias_registration->contraction = contraction;
+  }
+  return bias_registration;
+}
+
+/* ---------------------------------------------------------------------- */
+
+void FixPIMDLangevin::unregister_bias(PIMDBiasRegistration &registration)
+{
+  if (bias_registration.get() != &registration) return;
+  registration.owner = nullptr;
+  registration.adapter = nullptr;
+  bias_registration.reset();
+  bias_pending = false;
+  force_ready = true;
+}
+
+/* ---------------------------------------------------------------------- */
+
+PIMDBiasCoordinates
+FixPIMDLangevin::bias_coordinates(const PIMDBiasRegistration &registration) const
+{
+  int state_error = !bias_pending ? 1 : 0;
+  if ((bias_registration.get() != &registration) || (registration.owner != this)) state_error = 2;
+  MPI_Allreduce(MPI_IN_PLACE, &state_error, 1, MPI_INT, MPI_MAX, universe->uworld);
+  if (state_error == 2) error->all(FLERR, "Stale external PIMD bias registration");
+  if (state_error == 1) error->all(FLERR, "No pending external PIMD bias force evaluation");
+  return {bias_generation, update->ntimestep, atom->nlocal, atom->tag, atom->x, x_unwrap, xcall};
+}
+
+/* ---------------------------------------------------------------------- */
+
+void FixPIMDLangevin::submit_bias(const PIMDBiasRegistration &registration,
+                                  const PIMDBiasSubmission &submission, double *dynamical_virial)
+{
+  int state_error = 0;
+  if (!bias_pending) state_error = 1;
+  if (submission.generation != bias_generation) state_error = 2;
+  if ((bias_registration.get() != &registration) || (registration.owner != this)) state_error = 3;
+  MPI_Allreduce(MPI_IN_PLACE, &state_error, 1, MPI_INT, MPI_MAX, universe->uworld);
+  if (state_error == 3) error->all(FLERR, "Stale external PIMD bias registration");
+  if (state_error == 2) error->all(FLERR, "Stale external PIMD bias force evaluation");
+  if (state_error == 1) error->all(FLERR, "Duplicate external PIMD bias force submission");
+  int invalid = (submission.nlocal != atom->nlocal) || !submission.virial || !dynamical_virial ||
+      (atom->nlocal && !submission.force) || !std::isfinite(submission.energy);
+  if (!invalid) {
+    for (int i = 0; i < 3 * atom->nlocal; ++i)
+      if (!std::isfinite(submission.force[i])) invalid = 1;
+    for (int i = 0; i < 6; ++i)
+      if (!std::isfinite(submission.virial[i])) invalid = 1;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, universe->uworld);
+  if (invalid) error->all(FLERR, "Invalid external PIMD bias submission");
+  for (int i = 0; i < atom->nlocal; ++i)
+    for (int d = 0; d < 3; ++d) atom->f[i][d] += np * submission.force[3 * i + d];
+  for (int d = 0; d < 6; ++d) dynamical_virial[d] = np * submission.virial[d];
+
+  // Keep the physical kinetic estimators captured before external forces.
+  // Refresh only biased pressure from Cartesian forces, before adding springs
+  // or changing the force representation.
+  c_press->invoked_vector = -1;
+  c_pe->invoked_scalar = -1;
+  compute_vir();
+  compute_cvir();
+  bias_pending = false;
+  const auto *adapter = registration.adapter;
+  const bool tallied = adapter->energy_global_flag && adapter->thermo_energy;
+  complete_force_evaluation((np - (tallied ? 1 : 0)) * submission.energy);
+  force_ready = true;
+  if (update->setupflag) end_of_step();
+}
+
+/* ---------------------------------------------------------------------- */
+
+void FixPIMDLangevin::require_force_completion() const
+{
+  if (!force_ready) error->all(FLERR, "Missing external PIMD bias force submission");
+}
+
+/* ---------------------------------------------------------------------- */
+
+void FixPIMDLangevin::post_run()
+{
+  require_force_completion();
+}
+
+/* ---------------------------------------------------------------------- */
+
+void *FixPIMDLangevin::extract(const char *name, int &dim)
+{
+  dim = 0;
+  if (strcmp(name, "pimd_bias_interface") == 0) return static_cast<PIMDBiasInterface *>(this);
+  return FixPIMDNVE::extract(name, dim);
+}
+
+PIMDBiasCapabilities FixPIMDLangevin::bias_capabilities() const
+{
+  const bool supported = (strcmp(style, "pimd/langevin") == 0) && (igroup == 0) &&
+      (((method == PIMD) && (ensemble == NVT)) ||
+       ((method == NMPIMD) && ((ensemble == NVT) || (ensemble == NPT) || (ensemble == NPH))));
+  return {np, supported, supported, supported};
+}
+
+void FixPIMDLangevin::validate_bias_order(Fix *adapter) const
+{
+  bool found_core = false, found_adapter = false, correct_order = false;
+  int invalid = 0;
+  for (const auto &fix : modify->get_fix_list()) {
+    if (fix == this) found_core = true;
+    if (fix == adapter) {
+      correct_order = found_core;
+      found_adapter = true;
+    } else if (found_adapter && (modify->get_fix_mask(fix) & POST_FORCE) &&
+               (strcmp(fix->style, "GROUP") != 0))
+      invalid = 2;
+  }
+  if (!found_core || !found_adapter || !correct_order) invalid = 1;
+  MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, universe->uworld);
+  if (invalid == 1)
+    error->all(FLERR, "External PIMD bias adapter must be defined after its integrator");
+  if (invalid == 2)
+    error->all(FLERR,
+               "External PIMD bias adapter must be defined after all other post-force fixes");
 }

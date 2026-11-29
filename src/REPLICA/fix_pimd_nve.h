@@ -117,6 +117,9 @@ class FixPIMDNVE : public Fix {
   void init_normal_mode_coefficients();
   void nmpimd_transform(double **, double **, double *);
 
+  virtual bool has_external_bias() const { return false; }
+  void compute_physical_estimators();
+  void complete_force_evaluation(double extra_bead_energy = 0.0);
   void collect_xc();
   virtual void b_step();    // integrate for dt/2 according to B part (v <- v + f * dt/2)
   void q_step();
@@ -129,6 +132,7 @@ class FixPIMDNVE : public Fix {
   void unmap_coordinates(double **, imageint *);
   void remap_coordinates(double **, imageint *);
   double **normal_mode_transform_buffer();
+  const double *bead_vector(int bead, int local) const;
 
   double local_kinetic_energy_sum() const;
   void reduce_bead_and_total(double, double &, double &) const;
@@ -138,7 +142,7 @@ class FixPIMDNVE : public Fix {
   void compute_vir();
   void compute_totke();
   virtual void compute_spring_energy();
-  void compute_pote();
+  void compute_pote(double extra_bead_energy);
   void compute_tote();
   virtual void compute_t_prim();
   void compute_t_vir();

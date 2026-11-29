@@ -581,6 +581,22 @@ Major differences of *fix pimd/nvt* and *fix pimd/langevin* are:
 The normal-mode propagation and inter-partition communication machinery
 is shared by the current PIMD NVE/NVT hierarchy.
 
+PLUMED coupling
+---------------
+
+.. versionadded:: TBD
+
+The *pimd/langevin* style can exchange coordinates and physical bias forces
+with :doc:`fix plumed <fix_plumed>`.  Define the PIMD fix first and select it
+with the *pimd_fix* keyword of fix plumed.  For normal-mode PIMD the combined
+Cartesian forces are transformed once, after the bias has been added.
+The bias virial contributes to constant-pressure propagation while the
+physical-force kinetic estimators retain their original definition.
+See the path-integral section of :doc:`fix plumed <fix_plumed>` for supported
+ensembles, fixed coordinate contraction, force normalization, and restart
+requirements.
+
+
 Restart, fix_modify, output, run start/stop, minimize info
 """""""""""""""""""""""""""""""""""""""""""""""""""""""""""
 
@@ -751,8 +767,10 @@ the *sp* and *lj* keywords.
 
 The normal-mode PIMD path supports one or more processors per bead
 partition, with the same number of processors in every partition.
-Atom IDs must be consecutive.  The Cartesian *method* = *pimd* path currently supports one
-processor per bead partition.
+Atom IDs must be consecutive.  The Cartesian *method* = *pimd* path uses
+one processor per bead partition by default.  For *pimd/langevin* with
+a registered PLUMED path bias, it also supports the same number of MPI
+ranks on each bead, using the tagged bead exchange for spring forces.
 
 These fixes use the image flags of the atoms to keep the beads of each
 ring polymer together across periodic boundaries.  With the default
