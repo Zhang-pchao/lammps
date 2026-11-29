@@ -845,7 +845,7 @@ endif()
 set(LAMMPS_CXX_HEADERS angle.h atom.h bond.h citeme.h comm.h command.h compute.h dihedral.h domain.h
   error.h exceptions.h fix.h force.h group.h improper.h input.h info.h json.h json_fwd.h kspace.h
   lammps.h lattice.h library.h lmppython.h lmptype.h memory.h modify.h neighbor.h neigh_list.h
-  output.h pair.h platform.h pointers.h region.h timer.h universe.h update.h utils.h variable.h)
+  output.h pair.h pimd_bias_interface.h platform.h pointers.h region.h timer.h universe.h update.h utils.h variable.h)
 set(LAMMPS_FMT_HEADERS core.h format.h)
 set(LAMMPS_JSON_HEADERS json_fwd.hpp json.hpp)
 

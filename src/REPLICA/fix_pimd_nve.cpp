@@ -34,6 +34,7 @@
 #include "update.h"
 #include "utils.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -200,7 +201,7 @@ bool FixPIMDNVE::parse_keyword(int narg, char **arg, int &i)
   if (strcmp(arg[i], "fmass") == 0) {
     if (i + 2 > narg) utils::missing_cmd_args(FLERR, fmt::format("fix {} fmass", style), error);
     fmass = utils::numeric(FLERR, arg[i + 1], false, lmp);
-    if (fmass <= 0.0 || fmass > np) error->all(FLERR, "Invalid fmass value for fix {}", style);
+    if (!std::isfinite(fmass) || fmass <= 0.0 || fmass > np) error->all(FLERR, "Invalid fmass value for fix {}", style);
     i += 2;
     return true;
   }
@@ -355,8 +356,6 @@ void FixPIMDNVE::init()
   me = comm->me;
   nprocs = comm->nprocs;
   cmode = (nprocs == 1) ? SINGLE_PROC : MULTI_PROC;
-  if (method == PIMD && cmode == MULTI_PROC)
-    error->universe_all(FLERR, "Method pimd only supports a single processor per bead");
   if (method == PIMD && fmmode == NORMAL)
     error->universe_all(FLERR, "Normal mode mass is not supported for method pimd");
   nprocs_universe = universe->nprocs;
@@ -376,7 +375,7 @@ void FixPIMDNVE::init()
   delete[] iroots;
 
   ntotal = atom->natoms;
-  if (atom->nmax > maxlocal) reallocate();
+  if (atom->nmax > maxlocal || maxlocal == 0) reallocate();
   if (atom->nmax > maxunwrap) reallocate_x_unwrap();
   if (atom->nmax > maxxc) reallocate_xc();
 
@@ -413,6 +412,8 @@ void FixPIMDNVE::init()
 
 void FixPIMDNVE::setup(int vflag)
 {
+  if (method == PIMD && cmode == MULTI_PROC && !has_external_bias())
+    error->universe_all(FLERR, "Method pimd only supports a single processor per bead");
   if (method == NMPIMD || method == CMD) {
     unmap_coordinates(atom->x, atom->image);
     // Forward: bead coordinates to normal modes.
@@ -420,15 +421,21 @@ void FixPIMDNVE::setup(int vflag)
     nmpimd_transform(normal_mode_transform_buffer(), atom->x, M_x2xp[universe->iworld]);
   } else if (method == PIMD) {
     unmap_coordinates(atom->x, atom->image);
-    prepare_coordinates();
-    spring_force();
+    if (!has_external_bias()) {
+      prepare_coordinates();
+      spring_force();
+    }
   } else {
     error->universe_all(FLERR, fmt::format("Unknown method parameter for fix {}", style));
   }
   collect_xc();
-  compute_spring_energy();
-  compute_t_prim();
-  compute_p_prim();
+  // With a Cartesian bias, the direct-bead spring force and its estimators
+  // are evaluated together after the adapter has submitted the physical load.
+  if (method != PIMD || !has_external_bias()) {
+    compute_spring_energy();
+    compute_t_prim();
+    compute_p_prim();
+  }
   if (method == NMPIMD || method == CMD) {
     // Backward: normal modes to bead coordinates.
     inter_replica_comm(atom->x);
@@ -437,7 +444,7 @@ void FixPIMDNVE::setup(int vflag)
   remap_coordinates(atom->x, atom->image);
 
   post_force(vflag);
-  end_of_step();
+  if (!has_external_bias()) end_of_step();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -504,6 +511,14 @@ void FixPIMDNVE::prepare_coordinates()
 
 void FixPIMDNVE::post_force(int /*flag*/)
 {
+  compute_physical_estimators();
+  complete_force_evaluation();
+}
+
+/* ---------------------------------------------------------------------- */
+
+void FixPIMDNVE::compute_physical_estimators()
+{
   int nlocal = atom->nlocal;
   double **x = atom->x;
   imageint *image = atom->image;
@@ -528,17 +543,23 @@ void FixPIMDNVE::post_force(int /*flag*/)
   compute_xf_vir();
   compute_cvir();
   compute_t_vir();
+}
 
+/* ---------------------------------------------------------------------- */
+
+void FixPIMDNVE::complete_force_evaluation(double extra_bead_energy)
+{
   if (method == PIMD) {
     unmap_coordinates(atom->x, atom->image);
     prepare_coordinates();
     spring_force();
     compute_spring_energy();
     compute_t_prim();
+    if (has_external_bias()) compute_p_prim();
     remap_coordinates(atom->x, atom->image);
   }
 
-  compute_pote();
+  compute_pote(extra_bead_energy);
   if (method == NMPIMD || method == CMD) {
     // Forward: bead forces to normal-mode forces.
     inter_replica_comm(atom->f);
@@ -620,12 +641,36 @@ double FixPIMDNVE::compute_subclass_vector(int) const
 
 /* ---------------------------------------------------------------------- */
 
+// Return the vector collected for the same atom on another bead. The
+// one-rank buffer is tag-sorted; the distributed buffer is in local order.
+const double *FixPIMDNVE::bead_vector(int bead, int local) const
+{
+  if (cmode == SINGLE_PROC) return bufsortedall[bead * ntotal + atom->tag[local] - 1];
+  return &bufbeads[bead][3 * local];
+}
+
+/* ---------------------------------------------------------------------- */
+
 void FixPIMDNVE::collect_xc()
 {
   int nlocal = atom->nlocal;
   tagint *tag = atom->tag;
   double **x = atom->x;
-  if (ireplica == 0) {
+  if (method == PIMD && has_external_bias()) {
+    inter_replica_comm(x);
+    if (ireplica == 0) {
+      for (int i = 0; i < ntotal * 3; i++) xcall[i] = 0.0;
+      for (int i = 0; i < nlocal; i++) {
+        double *centroid = &xcall[3 * (tag[i] - 1)];
+        for (int bead = 0; bead < np; bead++) {
+          const double *position = bead_vector(bead, i);
+          for (int d = 0; d < 3; d++) centroid[d] += position[d] * inverse_np;
+        }
+      }
+      if (cmode == MULTI_PROC)
+        MPI_Allreduce(MPI_IN_PLACE, xcall, ntotal * 3, MPI_DOUBLE, MPI_SUM, world);
+    }
+  } else if (ireplica == 0) {
     if (cmode == SINGLE_PROC) {
       for (int i = 0; i < nlocal; i++) {
         xcall[3 * i + 0] = xcall[3 * i + 1] = xcall[3 * i + 2] = 0.0;
@@ -753,18 +798,20 @@ void FixPIMDNVE::spring_force()
   int *mask = atom->mask;
   int *type = atom->type;
   int nlocal = atom->nlocal;
-  tagint *tag = atom->tag;
 
   for (int i = 0; i < nlocal; i++) {
     if (!(mask[i] & groupbit)) continue;
 
-    double delx1 = bufsortedall[x_last * nlocal + tag[i] - 1][0] - x[i][0];
-    double dely1 = bufsortedall[x_last * nlocal + tag[i] - 1][1] - x[i][1];
-    double delz1 = bufsortedall[x_last * nlocal + tag[i] - 1][2] - x[i][2];
+    const double *prev = bead_vector(x_last, i);
+    const double *next = bead_vector(x_next, i);
 
-    double delx2 = bufsortedall[x_next * nlocal + tag[i] - 1][0] - x[i][0];
-    double dely2 = bufsortedall[x_next * nlocal + tag[i] - 1][1] - x[i][1];
-    double delz2 = bufsortedall[x_next * nlocal + tag[i] - 1][2] - x[i][2];
+    double delx1 = prev[0] - x[i][0];
+    double dely1 = prev[1] - x[i][1];
+    double delz1 = prev[2] - x[i][2];
+
+    double delx2 = next[0] - x[i][0];
+    double dely2 = next[1] - x[i][1];
+    double delz2 = next[2] - x[i][2];
 
     double ff = fbond * _mass[type[i]];
     f[i][0] += (delx1 + delx2) * ff;
@@ -948,7 +995,7 @@ void FixPIMDNVE::reallocate_x_unwrap()
 
 void FixPIMDNVE::reallocate()
 {
-  maxlocal = atom->nmax;
+  maxlocal = std::max(1, atom->nmax);
   ntotal = atom->natoms;
   maxsend = maxlocal;
   if (cmode == SINGLE_PROC) {
@@ -974,7 +1021,7 @@ void FixPIMDNVE::reallocate()
 
 void FixPIMDNVE::inter_replica_comm(double **ptr)
 {
-  if (atom->nmax > maxlocal) reallocate();
+  if (atom->nmax > maxlocal || maxlocal == 0) reallocate();
   int nlocal = atom->nlocal;
   tagint *tag = atom->tag;
   int i, m;
@@ -1333,12 +1380,12 @@ void FixPIMDNVE::compute_spring_energy()
 
 /* ---------------------------------------------------------------------- */
 
-void FixPIMDNVE::compute_pote()
+void FixPIMDNVE::compute_pote(double extra_bead_energy)
 {
   pe_bead = 0.0;
   pote = 0.0;
   c_pe->compute_scalar();
-  pe_bead = c_pe->scalar;
+  pe_bead = c_pe->scalar + extra_bead_energy;
   double pot_energy_partition = pe_bead / universe->procs_per_world[universe->iworld];
   MPI_Allreduce(&pot_energy_partition, &pote, 1, MPI_DOUBLE, MPI_SUM, universe->uworld);
 }

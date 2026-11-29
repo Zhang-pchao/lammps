@@ -21,10 +21,11 @@ FixStyle(pimd/langevin,FixPIMDLangevin);
 #define FIX_PIMD_LANGEVIN_H
 
 #include "fix_pimd_nve.h"
+#include "pimd_bias_interface.h"
 
 namespace LAMMPS_NS {
 
-class FixPIMDLangevin : public FixPIMDNVE {
+class FixPIMDLangevin : public FixPIMDNVE, public PIMDBiasInterface {
  public:
   FixPIMDLangevin(class LAMMPS *, int, char **);
   ~FixPIMDLangevin() override;
@@ -38,7 +39,28 @@ class FixPIMDLangevin : public FixPIMDNVE {
 
   void end_of_step() override;
 
+  int setmask() override;
+  void init() override;
+  void post_force(int) override;
+  void *extract(const char *, int &) override;
+  void post_run() override;
+  PIMDBiasCapabilities bias_capabilities() const override;
+  std::shared_ptr<PIMDBiasRegistration> register_bias(Fix *, PIMDBiasMode, bool) override;
+  void unregister_bias(PIMDBiasRegistration &) override;
+  PIMDBiasCoordinates bias_coordinates(const PIMDBiasRegistration &) const override;
+  void submit_bias(const PIMDBiasRegistration &, const PIMDBiasSubmission &, double *) override;
+
  protected:
+  std::shared_ptr<PIMDBiasRegistration> bias_registration;
+  std::uint64_t bias_generation = 0;
+  bool bias_pending = false;
+  bool force_ready = true;
+  void validate_partition_topology();
+  void check_atom_consistency();
+  void validate_bias_order(Fix *) const;
+  void require_force_completion() const;
+  bool has_external_bias() const override { return bool(bias_registration); }
+
   bool parse_keyword(int, char **, int &) override;
   void setup_subclass_state() override;
   int seed;
@@ -73,7 +95,7 @@ class FixPIMDLangevin : public FixPIMDNVE {
   int pdim;
   int p_flag[6];
   double p_target[6];
-  double vw[6];               // barostat velocity
+  double vw[6] = {};               // barostat velocity
   double ke_tensor[6];        // kinetic energy tensor
   double c_vir_tensor[6];     // centroid-virial tensor
   double stress_tensor[6];    // path integral centroid-virial stress tensor
