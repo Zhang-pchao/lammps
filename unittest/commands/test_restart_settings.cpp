@@ -94,6 +94,31 @@ protected:
     }
 };
 
+TEST_F(RestartSettingsTest, initial_atom_reserve)
+{
+    BEGIN_HIDE_OUTPUT();
+    command("units lj");
+    command("lattice fcc 0.84");
+    command("region box block 0 2 0 2 0 2");
+    command("create_box 1 box");
+    command("create_atoms 1 box");
+    command("mass 1 1");
+    command("write_restart reserve.restart");
+    command("clear");
+    command("read_restart reserve.restart");
+    const int default_capacity = lmp->atom->nmax;
+    command("clear");
+    command("read_restart reserve.restart noremap atom/reserve 256");
+    EXPECT_EQ(lmp->atom->nmax, 256);
+    EXPECT_EQ(lmp->atom->natoms, 32);
+    command("clear");
+    command("read_restart reserve.restart atom/reserve 1 remap");
+    EXPECT_EQ(lmp->atom->nmax, default_capacity);
+    EXPECT_EQ(lmp->atom->natoms, 32);
+    END_HIDE_OUTPUT();
+    delete_file("reserve.restart");
+}
+
 TEST_F(RestartSettingsTest, granular_limit_damping)
 {
     if (!Info::has_package("GRANULAR")) GTEST_SKIP();

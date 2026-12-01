@@ -50,8 +50,7 @@ ReadRestart::ReadRestart(LAMMPS *lmp) : Command(lmp) {}
 
 void ReadRestart::command(int narg, char **arg)
 {
-  if (narg != 1 && narg != 2)
-    error->all(FLERR, Error::COMMAND, "Read_restart must have one or two arguments");
+  if (narg < 1) utils::missing_cmd_args(FLERR, "read_restart", error);
 
   if (domain->box_exist)
     error->all(FLERR, Error::COMMAND, "Cannot use read_restart after simulation box is defined"
@@ -63,13 +62,20 @@ void ReadRestart::command(int narg, char **arg)
   MPI_Comm_rank(world,&me);
   MPI_Comm_size(world,&nprocs);
 
-  // check for remap option
-
   int remapflag = 1;
-  if (narg == 2) {
-    if (strcmp(arg[1],"noremap") == 0) remapflag = 0;
-    else if (strcmp(arg[1],"remap") == 0) remapflag = 1; // for backward compatibility
-    else error->all(FLERR, 1, "Unknown read_restart keyword {}", arg[1]);
+  int reserve = 0;
+  bool remap_set = false;
+  for (int iarg = 1; iarg < narg; ++iarg) {
+    if (strcmp(arg[iarg],"noremap") == 0 || strcmp(arg[iarg],"remap") == 0) {
+      if (remap_set) error->all(FLERR, iarg, "Repeated read_restart remap option");
+      remapflag = (strcmp(arg[iarg],"remap") == 0);
+      remap_set = true;
+    } else if (strcmp(arg[iarg],"atom/reserve") == 0) {
+      if (reserve) error->all(FLERR, iarg, "Repeated read_restart atom/reserve option");
+      if (++iarg == narg) utils::missing_cmd_args(FLERR, "read_restart atom/reserve", error);
+      reserve = utils::inumeric(FLERR, arg[iarg], false, lmp);
+      if (reserve <= 0) error->all(FLERR, iarg, "Atom reserve must be positive");
+    } else error->all(FLERR, iarg, "Unknown read_restart keyword {}", arg[iarg]);
   }
 
   // if filename contains "*", search dir for latest restart file
@@ -126,18 +132,16 @@ void ReadRestart::command(int narg, char **arg)
 
   // problem setup using info from header
 
-  int n;
-  if (nprocs == 1) n = static_cast<int> (atom->natoms);
-  else n = static_cast<int> (LB_FACTOR * atom->natoms / nprocs);
+  bigint estimate = atom->natoms;
+  if (nprocs > 1) estimate = static_cast<bigint>(LB_FACTOR * atom->natoms / nprocs);
+  if (estimate > MAXSMALLINT) error->one(FLERR, "Too many atoms created on one or more procs");
 
   atom->allocate_type_arrays();
   atom->deallocate_topology();
 
-  // allocate atom arrays to size N, rounded up by AtomVec->DELTA
+  // Keep the atom style's normal rounding if the initial estimate exceeds the reserve.
 
-  bigint nbig = n;
-  nbig = atom->avec->roundup(nbig);
-  n = static_cast<int> (nbig);
+  int n = (reserve && estimate <= reserve) ? reserve : static_cast<int>(atom->avec->roundup(estimate));
   atom->avec->grow(n);
   n = atom->nmax;
 
