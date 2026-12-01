@@ -65,7 +65,9 @@ AtomVecKokkos::~AtomVecKokkos()
 // Kokkos atom arrays grow in smaller increments than host-only arrays.
 bigint AtomVecKokkos::roundup(bigint n)
 {
-  if (n > MAXSMALLINT) error->one(FLERR,"Too many atoms created on one or more procs");
+  const bigint standard = AtomVec::roundup(n);
+  // Keep the host rounding when at least half the initial slots are needed.
+  if (standard - n <= n) return standard;
   const auto remainder = n % LMP_KOKKOS_AV_DELTA;
   if (remainder) n += LMP_KOKKOS_AV_DELTA - remainder;
   if (n > MAXSMALLINT) error->one(FLERR,"Too many atoms created on one or more procs");
@@ -80,6 +82,12 @@ void AtomVecKokkos::grow_for_receive(bigint required)
 {
   if (required < nmax) return;
   if (required >= MAXSMALLINT) error->one(FLERR,"Per-processor system is too big");
+  // Once arrays reach a normal host block, preserve the existing growth
+  // policy and capacity for large subdomains.
+  if (nmax >= AtomVec::roundup(1)) {
+    while (required >= nmax) grow(0);
+    return;
+  }
   const bigint spare = std::max(LMP_KOKKOS_AV_DELTA, required / 8);
   grow(static_cast<int>(std::min<bigint>(MAXSMALLINT, required + spare)));
 }
