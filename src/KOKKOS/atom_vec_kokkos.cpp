@@ -60,6 +60,18 @@ AtomVecKokkos::~AtomVecKokkos()
 
 /* ---------------------------------------------------------------------- */
 
+// Kokkos atom arrays grow in smaller increments than host-only arrays.
+bigint AtomVecKokkos::roundup(bigint n)
+{
+  if (n > MAXSMALLINT) error->one(FLERR,"Too many atoms created on one or more procs");
+  const auto remainder = n % LMP_KOKKOS_AV_DELTA;
+  if (remainder) n += LMP_KOKKOS_AV_DELTA - remainder;
+  if (n > MAXSMALLINT) error->one(FLERR,"Too many atoms created on one or more procs");
+  return n;
+}
+
+/* ---------------------------------------------------------------------- */
+
 namespace {
 template<class DeviceType,int PBC_FLAG,int TRICLINIC,int DEFAULT>
 struct AtomVecKokkos_PackComm {

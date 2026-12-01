@@ -28,6 +28,7 @@ class AtomVecKokkos : virtual public AtomVec {
  public:
   AtomVecKokkos(class LAMMPS *);
   ~AtomVecKokkos() override;
+  bigint roundup(bigint) override;
 
   using KeyViewType = DAT::t_kkfloat_1d_3_lr;
   using BinOp = BinOp3DLAMMPS<KeyViewType>;
