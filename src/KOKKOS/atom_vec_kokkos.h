@@ -158,6 +158,7 @@ class AtomVecKokkos : virtual public AtomVec {
   virtual void set_size_exchange();
 
  protected:
+  void grow_for_receive(bigint);
   DAT::t_tagint_1d d_tag;
   DAT::t_int_1d d_type, d_mask;
   HAT::t_tagint_1d h_tag;

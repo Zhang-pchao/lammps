@@ -21,6 +21,8 @@
 #include "error.h"
 #include "kokkos.h"
 
+#include <algorithm>
+
 using namespace LAMMPS_NS;
 
 /* ---------------------------------------------------------------------- */
@@ -68,6 +70,18 @@ bigint AtomVecKokkos::roundup(bigint n)
   if (remainder) n += LMP_KOKKOS_AV_DELTA - remainder;
   if (n > MAXSMALLINT) error->one(FLERR,"Too many atoms created on one or more procs");
   return n;
+}
+
+/* ---------------------------------------------------------------------- */
+
+// Receive sizes are known before unpacking. Leave headroom for fluctuations
+// between neighbor rebuilds without repeatedly reallocating all atom fields.
+void AtomVecKokkos::grow_for_receive(bigint required)
+{
+  if (required < nmax) return;
+  if (required >= MAXSMALLINT) error->one(FLERR,"Per-processor system is too big");
+  const bigint spare = std::max(LMP_KOKKOS_AV_DELTA, required / 8);
+  grow(static_cast<int>(std::min<bigint>(MAXSMALLINT, required + spare)));
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1775,7 +1789,7 @@ struct AtomVecKokkos_UnpackBorder {
 void AtomVecKokkos::unpack_border_kokkos(const int &n, const int &first,
                                                const DAT::tdual_double_2d_lr &buf,
                                                ExecutionSpace space) {
-  while (first+n >= nmax) grow(0);
+  grow_for_receive(static_cast<bigint>(first) + n);
 
   atomKK->sync(space,datamask_border);
 
@@ -2176,7 +2190,7 @@ void AtomVecKokkos::unpack_border_vel_kokkos(
     const int &n, const int &first,
     const DAT::tdual_double_2d_lr &buf,ExecutionSpace space) {
 
-  while (first+n >= nmax) grow(0);
+  grow_for_receive(static_cast<bigint>(first) + n);
 
   atomKK->sync(space,datamask_border_vel);
 
@@ -2845,7 +2859,7 @@ int AtomVecKokkos::unpack_exchange_kokkos(DAT::tdual_double_2d_lr &k_buf, int nr
                                               int dim, double lo, double hi, ExecutionSpace space,
                                               DAT::tdual_int_1d &k_indices)
 {
-  while (nlocal + nrecv/size_exchange >= nmax) grow(0);
+  grow_for_receive(static_cast<bigint>(nlocal) + nrecv/size_exchange);
 
   atomKK->sync(space,datamask_exchange);
 
