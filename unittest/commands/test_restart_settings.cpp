@@ -20,6 +20,7 @@
 #include "lammps.h"
 
 #include "atom.h"
+#include "atom_vec.h"
 #include "info.h"
 #include "library.h"
 #include "utils.h"
@@ -117,6 +118,20 @@ TEST_F(RestartSettingsTest, initial_atom_reserve)
     EXPECT_EQ(lmp->atom->natoms, 32);
     END_HIDE_OUTPUT();
     delete_file("reserve.restart");
+}
+
+TEST_F(RestartSettingsTest, kokkos_atom_rounding)
+{
+    command("atom_style atomic");
+    auto *avec = lmp->atom->avec;
+    if (!avec->kokkosable) GTEST_SKIP() << "requires a Kokkos atom style";
+
+    const auto block = avec->AtomVec::roundup(1);
+    EXPECT_EQ(avec->roundup(0), 0);
+    EXPECT_GE(avec->roundup(1), 1);
+    EXPECT_LT(avec->roundup(1), block);
+    EXPECT_EQ(avec->roundup(block / 2), block);
+    EXPECT_EQ(avec->roundup(block + 1), avec->AtomVec::roundup(block + 1));
 }
 
 TEST_F(RestartSettingsTest, granular_limit_damping)
