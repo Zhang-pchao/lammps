@@ -19,6 +19,7 @@
 #include "fix_plumed.h"
 
 #include "atom.h"
+#include "atom_masks.h"
 #include "comm.h"
 #include "compute.h"
 #include "domain.h"
@@ -51,6 +52,10 @@ FixPlumed::FixPlumed(LAMMPS *lmp, int narg, char **arg) :
     Fix(lmp, narg, arg), p(nullptr), nlocal(0), gatindex(nullptr), masses(nullptr),
     charges(nullptr), id_pe(nullptr), id_press(nullptr)
 {
+
+  // PLUMED reads local atom data and adds its bias to the existing forces.
+  datamask_read = X_MASK | F_MASK | TAG_MASK | TYPE_MASK | MASS_MASK | RMASS_MASK | Q_MASK;
+  datamask_modify = F_MASK;
 
   if (!atom->tag_enable) error->all(FLERR, "Fix plumed requires atom tags");
 
@@ -412,7 +417,6 @@ void FixPlumed::post_force(int /* vflag */)
   p->cmd("setForces", &atom->f[0][0]);
   p->cmd("setMasses", &masses[0]);
   p->cmd("setCharges", &charges[0]);
-  p->cmd("getBias", &bias);
 
   // Pass virial to plumed
   // If energy is needed plmd_virial is equal to LAMMPS' virial
@@ -436,6 +440,10 @@ void FixPlumed::post_force(int /* vflag */)
                      " Remove the tail corrections by removing the"
                      " command: pair_modify tail yes");
 
+    // Energy and pressure computes (including fix_modify replacements) may
+    // access additional atom fields. Keep the full host view on these steps.
+    atom->sync_host_arrays(ALL_MASK);
+
     // compute the potential energy
     double pot_energy = 0.;
     c_pe->compute_scalar();
@@ -448,6 +456,7 @@ void FixPlumed::post_force(int /* vflag */)
 
     // Compute pressure due to the virial (no kinetic energy term!)
     c_press->compute_vector();
+    atom->modified_host_arrays(ALL_MASK);
     virial_lmp = c_press->vector;
 
     // Check if pressure is finite
@@ -477,6 +486,7 @@ void FixPlumed::post_force(int /* vflag */)
   }
   // do the real calculation:
   p->cmd("performCalc");
+  p->cmd("getBias", &bias);
 
   if (plumedStopCondition) timer->force_timeout();
 

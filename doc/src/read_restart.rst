@@ -8,9 +8,17 @@ Syntax
 
 .. code-block:: LAMMPS
 
-   read_restart file
+   read_restart file keyword ...
 
 * file = name of binary restart file to read in
+* zero or more optional keywords may be appended
+* keyword = *noremap* or *atom/reserve*
+
+  .. parsed-literal::
+
+     *noremap* = keep coordinates outside the simulation box on input
+     *atom/reserve* value = N
+       N = initial space for owned and ghost atoms per MPI rank
 
 Examples
 """"""""
@@ -19,6 +27,7 @@ Examples
 
    read_restart save.10000
    read_restart restart.*
+   read_restart restart.* atom/reserve 2048
 
 Description
 """""""""""
@@ -35,6 +44,17 @@ processors in the current simulation and the settings of the
 :doc:`processors <processors>` command.  The partitioning can later be
 changed by the :doc:`balance <balance>` or :doc:`fix balance
 <fix_balance>` commands.
+
+.. versionadded:: TBD
+
+The *atom/reserve* keyword requests space for *N* atoms per MPI rank
+when reading the file.  For a small system on a GPU, a smaller initial
+allocation can reduce the volume of atom data copied between the CPU
+and GPU each timestep.  Choose *N* to include both local and ghost
+atoms.  The arrays can grow during the run.  Omitting this keyword,
+or specifying a value below the initial estimate of local atoms per
+rank, uses the atom style's usual allocation size.  The setting applies
+only to this read.
 
 .. versionremoved:: 23Jun2022
 
