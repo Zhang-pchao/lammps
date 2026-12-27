@@ -538,56 +538,7 @@ void FixPlumed::post_force(int /* vflag */)
     return;
   }
 
-  int update_gatindex = 0;
-
-  if (natoms != int(atom->natoms))
-    error->all(FLERR, "Fix plumed does not support simulations with varying numbers of atoms");
-
-  // Try to find out if the domain decomposition has been updated:
-
-  if (nlocal != atom->nlocal) {
-
-    delete[] charges;
-    delete[] masses;
-    delete[] gatindex;
-
-    nlocal = atom->nlocal;
-    gatindex = new int[nlocal];
-    masses = new double[nlocal];
-    charges = new double[nlocal];
-    update_gatindex = 1;
-
-  } else {
-
-    for (int i = 0; i < nlocal; i++) {
-      if (gatindex[i] != atom->tag[i] - 1) {
-        update_gatindex = 1;
-        break;
-      }
-    }
-  }
-  MPI_Allreduce(MPI_IN_PLACE, &update_gatindex, 1, MPI_INT, MPI_SUM, world);
-
-  // In case it has been updated, rebuild the local mass/charges array
-  // and tell plumed about the change:
-
-  if (update_gatindex) {
-    for (int i = 0; i < nlocal; i++) gatindex[i] = atom->tag[i] - 1;
-    // Get masses
-    if (atom->rmass_flag) {
-      for (int i = 0; i < nlocal; i++) masses[i] = atom->rmass[i];
-    } else {
-      for (int i = 0; i < nlocal; i++) masses[i] = atom->mass[atom->type[i]];
-    }
-    // Get charges
-    if (atom->q_flag) {
-      for (int i = 0; i < nlocal; i++) charges[i] = atom->q[i];
-    } else {
-      for (int i = 0; i < nlocal; i++) charges[i] = 0.0;
-    }
-    p->cmd("setAtomsNlocal", &nlocal);
-    p->cmd("setAtomsGatindex", gatindex);
-  }
+  update_atom_data();
 
   // set up local virial/box. plumed uses full 3x3 matrices
   double plmd_virial[3][3];
