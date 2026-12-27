@@ -20,6 +20,7 @@
 #include "lammps.h"
 
 #include "atom.h"
+#include "atom_vec.h"
 #include "info.h"
 #include "library.h"
 #include "utils.h"
@@ -93,6 +94,45 @@ protected:
         delete_file("roundtrip_b.restart");
     }
 };
+
+TEST_F(RestartSettingsTest, initial_atom_reserve)
+{
+    BEGIN_HIDE_OUTPUT();
+    command("units lj");
+    command("lattice fcc 0.84");
+    command("region box block 0 2 0 2 0 2");
+    command("create_box 1 box");
+    command("create_atoms 1 box");
+    command("mass 1 1");
+    command("write_restart reserve.restart");
+    command("clear");
+    command("read_restart reserve.restart");
+    const int default_capacity = lmp->atom->nmax;
+    command("clear");
+    command("read_restart reserve.restart noremap atom/reserve 256");
+    EXPECT_EQ(lmp->atom->nmax, 256);
+    EXPECT_EQ(lmp->atom->natoms, 32);
+    command("clear");
+    command("read_restart reserve.restart atom/reserve 1 remap");
+    EXPECT_EQ(lmp->atom->nmax, default_capacity);
+    EXPECT_EQ(lmp->atom->natoms, 32);
+    END_HIDE_OUTPUT();
+    delete_file("reserve.restart");
+}
+
+TEST_F(RestartSettingsTest, kokkos_atom_rounding)
+{
+    command("atom_style atomic");
+    auto *avec = lmp->atom->avec;
+    if (!avec->kokkosable) GTEST_SKIP() << "requires a Kokkos atom style";
+
+    const auto block = avec->AtomVec::roundup(1);
+    EXPECT_EQ(avec->roundup(0), 0);
+    EXPECT_GE(avec->roundup(1), 1);
+    EXPECT_LT(avec->roundup(1), block);
+    EXPECT_EQ(avec->roundup(block / 2), block);
+    EXPECT_EQ(avec->roundup(block + 1), avec->AtomVec::roundup(block + 1));
+}
 
 TEST_F(RestartSettingsTest, granular_limit_damping)
 {

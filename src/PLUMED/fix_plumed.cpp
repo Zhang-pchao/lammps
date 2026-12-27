@@ -19,6 +19,7 @@
 #include "fix_plumed.h"
 
 #include "atom.h"
+#include "atom_masks.h"
 #include "comm.h"
 #include "compute.h"
 #include "domain.h"
@@ -104,6 +105,12 @@ FixPlumed::FixPlumed(LAMMPS *lmp, int narg, char **arg) :
   if (path_contraction_flag && path_integral_mode != PATH_INTEGRAL_CV_MEAN)
     error->all(FLERR, "Fix plumed path_contraction requires path_integral cv_mean");
 
+  // Keep the full host view when the PIMD integrator shares the bias.
+  if (path_integral_mode == PATH_INTEGRAL_OFF) {
+    datamask_read = X_MASK | F_MASK | TAG_MASK | TYPE_MASK | MASS_MASK | RMASS_MASK | Q_MASK;
+    datamask_modify = F_MASK;
+  }
+
   double settings[3] = {double(path_integral_mode), double(path_contraction_flag),
                         path_contraction};
   double minimum[3], maximum[3];
@@ -132,10 +139,10 @@ FixPlumed::FixPlumed(LAMMPS *lmp, int narg, char **arg) :
   }
   if (path_integral_mode == PATH_INTEGRAL_COORDINATE_MEAN)
     MPI_Bcast(&api_version, 1, MPI_INT, 0, universe->uworld);
-  if ((api_version < 5) || (api_version > 13))
+  if ((api_version < 5) || (api_version > 15))
     error->all(FLERR,
                "Incompatible API version for PLUMED in fix plumed. "
-               "Supported PLUMED API versions are 5 through 13.");
+               "This evaluation build accepts PLUMED command API versions 5 through 15.");
 
 #if !defined(MPI_STUBS)
   // If the -partition option is activated then enable
@@ -622,7 +629,6 @@ void FixPlumed::post_force(int /* vflag */)
   p->cmd("setForces", &atom->f[0][0]);
   p->cmd("setMasses", &masses[0]);
   p->cmd("setCharges", &charges[0]);
-  p->cmd("getBias", &bias);
 
   // Pass virial to plumed
   // If energy is needed plmd_virial is equal to LAMMPS' virial
@@ -646,6 +652,8 @@ void FixPlumed::post_force(int /* vflag */)
                      " Remove the tail corrections by removing the"
                      " command: pair_modify tail yes");
 
+    atom->sync_host_arrays(ALL_MASK);
+
     // compute the potential energy
     double pot_energy = 0.;
     c_pe->compute_scalar();
@@ -658,6 +666,7 @@ void FixPlumed::post_force(int /* vflag */)
 
     // Compute pressure due to the virial (no kinetic energy term!)
     c_press->compute_vector();
+    atom->modified_host_arrays(ALL_MASK);
     virial_lmp = c_press->vector;
 
     // Check if pressure is finite
@@ -687,6 +696,7 @@ void FixPlumed::post_force(int /* vflag */)
   }
   // do the real calculation:
   p->cmd("performCalc");
+  p->cmd("getBias", &bias);
 
   if (plumedStopCondition) timer->force_timeout();
 

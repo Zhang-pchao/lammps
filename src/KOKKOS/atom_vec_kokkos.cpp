@@ -21,6 +21,8 @@
 #include "error.h"
 #include "kokkos.h"
 
+#include <algorithm>
+
 using namespace LAMMPS_NS;
 
 /* ---------------------------------------------------------------------- */
@@ -56,6 +58,41 @@ AtomVecKokkos::~AtomVecKokkos()
   buffer_size = 0;
 
   ngrow = 0;
+}
+
+/* ---------------------------------------------------------------------- */
+
+// Kokkos atom arrays grow in smaller increments than host-only arrays.
+bigint AtomVecKokkos::roundup(bigint n)
+{
+  if (n > MAXSMALLINT) error->one(FLERR,"Too many atoms created on one or more procs");
+  const bigint standard = AtomVec::roundup(n);
+  // Keep the host rounding when at least half the initial slots are needed.
+  if (standard - n <= n) return standard;
+  const auto remainder = n % LMP_KOKKOS_AV_DELTA;
+  return remainder ? n + LMP_KOKKOS_AV_DELTA - remainder : n;
+}
+
+/* ---------------------------------------------------------------------- */
+
+// Receive sizes are known before unpacking. Leave headroom for fluctuations
+// between neighbor rebuilds without repeatedly reallocating all atom fields.
+void AtomVecKokkos::grow_for_receive(bigint required)
+{
+  if (required < nmax) return;
+  if (required >= MAXSMALLINT) error->one(FLERR,"Per-processor system is too big");
+  const bigint spare = std::max(LMP_KOKKOS_AV_DELTA, required / 8);
+  if (required > MAXSMALLINT - spare) {
+    grow(static_cast<int>(required + 1));
+    return;
+  }
+  // Once arrays reach a normal host block, preserve the existing growth
+  // policy and capacity for large subdomains.
+  if (nmax >= AtomVec::roundup(1)) {
+    while (required >= nmax) grow(0);
+    return;
+  }
+  grow(static_cast<int>(required + spare));
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1763,7 +1800,7 @@ struct AtomVecKokkos_UnpackBorder {
 void AtomVecKokkos::unpack_border_kokkos(const int &n, const int &first,
                                                const DAT::tdual_double_2d_lr &buf,
                                                ExecutionSpace space) {
-  while (first+n >= nmax) grow(0);
+  grow_for_receive(static_cast<bigint>(first) + n);
 
   atomKK->sync(space,datamask_border);
 
@@ -2164,7 +2201,7 @@ void AtomVecKokkos::unpack_border_vel_kokkos(
     const int &n, const int &first,
     const DAT::tdual_double_2d_lr &buf,ExecutionSpace space) {
 
-  while (first+n >= nmax) grow(0);
+  grow_for_receive(static_cast<bigint>(first) + n);
 
   atomKK->sync(space,datamask_border_vel);
 
@@ -2833,7 +2870,7 @@ int AtomVecKokkos::unpack_exchange_kokkos(DAT::tdual_double_2d_lr &k_buf, int nr
                                               int dim, double lo, double hi, ExecutionSpace space,
                                               DAT::tdual_int_1d &k_indices)
 {
-  while (nlocal + nrecv/size_exchange >= nmax) grow(0);
+  grow_for_receive(static_cast<bigint>(nlocal) + nrecv/size_exchange);
 
   atomKK->sync(space,datamask_exchange);
 
