@@ -77,6 +77,103 @@ create_atoms 1 single &
             os.remove(self.cont_file)
 
     ##############################
+    def test_plumed_shared_computes(self):
+        """PLUMED reads the physical terms and leaves user computes usable."""
+        if not self.lmp.has_style("fix", "plumed") or not os.getenv("PLUMED_KERNEL"):
+            self.skipTest("Requires fix plumed and a configured PLUMED kernel")
+        from tempfile import TemporaryDirectory
+        from lammps import LMP_TYPE_SCALAR
+
+        lmp = self.lmp
+        with TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "plumed.dat"), "w") as f:
+                f.write("UNITS LENGTH=A ENERGY=eV\nu: ENERGY\nd: DISTANCE ATOMS=1,2\n"
+                        "b: RESTRAINT ARG=d AT=1.0 KAPPA=5\n"
+                        f"PRINT ARG=u,b.bias FILE={tmp}/values FMT=%22.15e STRIDE=1\n"
+                        "FLUSH STRIDE=1\n")
+            lmp.commands_string(f"""units metal
+atom_style atomic
+atom_modify map array
+region box block 0 12 0 12 0 12
+create_box 1 box
+create_atoms 1 single 5 6 6
+create_atoms 1 single 6.3 6.5 6.25
+mass 1 20
+pair_style lj/cut 4
+pair_coeff * * 0.3 1
+compute e all pe
+compute p all pressure NULL virial
+compute refE all pe
+compute refP all pressure NULL virial
+fix bias all plumed plumedfile "{tmp}/plumed.dat" outfile "{tmp}/log"
+fix_modify bias pe e press p
+fix integrate all nve
+thermo_style custom step epair
+run 2
+""")
+            with open(os.path.join(tmp, "values")) as f:
+                values = [list(map(float, s.split())) for s in f if not s.startswith("#")]
+            self.assertEqual(len(values), 3)
+            _, physical, bias = values[-1]
+            self.assertGreater(abs(bias), 0.01)
+            for name in ("e", "refE"):
+                energy = lmp.extract_compute(name, LMP_STYLE_GLOBAL, LMP_TYPE_SCALAR)
+                self.assertAlmostEqual(energy, physical + bias, places=10)
+            pressure = lmp.extract_compute("p", LMP_STYLE_GLOBAL, LMP_TYPE_VECTOR)[:6]
+            reference = lmp.extract_compute("refP", LMP_STYLE_GLOBAL, LMP_TYPE_VECTOR)[:6]
+            self.assertEqual(pressure, reference)
+            lmp.command("fix_modify bias pe refE press refP")
+            lmp.command("unfix bias")
+            for name in ("e", "p", "refE", "refP"):
+                self.assertTrue(lmp.has_id("compute", name))
+
+    def test_plumed_energy_restraint(self):
+        """Biasing U changes forces by 1 + dV/dU, independent of thermo flags."""
+        if not self.lmp.has_style("fix", "plumed") or not os.getenv("PLUMED_KERNEL"):
+            self.skipTest("Requires fix plumed and a configured PLUMED kernel")
+        from tempfile import TemporaryDirectory
+
+        lmp = self.lmp
+        lmp.commands_string("""units metal
+atom_modify map array
+region box block 0 12 0 12 0 12
+create_box 1 box
+create_atoms 1 single 5 6 6
+create_atoms 1 single 6.3 6.5 6.25
+mass 1 20
+pair_style lj/cut 4
+pair_coeff * * 0.3 1
+thermo_style custom step pe pxx pyy pzz pxy pxz pyz
+thermo_modify norm no
+run 0
+""")
+
+        def forces():
+            f = lmp.extract_atom("f")
+            return [f[i][j] for i in range(2) for j in range(3)]
+
+        components = ("pxx", "pyy", "pzz", "pxy", "pxz", "pyz")
+        pressure = [lmp.get_thermo(p) for p in components]
+        force = forces()
+        energy = lmp.get_thermo("pe")
+        self.assertTrue(all(abs(x) > 1.e-5 for x in pressure + force + [energy]))
+        with TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "plumed.dat"), "w") as f:
+                f.write("UNITS ENERGY=eV\nu: ENERGY\nb: RESTRAINT ARG=u AT=0 KAPPA=2\n")
+            lmp.command(f'fix b all plumed plumedfile "{tmp}/plumed.dat" outfile "{tmp}/log"')
+            for eflag, vflag in (("yes", "yes"), ("no", "yes"), ("yes", "no")):
+                lmp.command(f"fix_modify b energy {eflag} virial {vflag}")
+                lmp.command("run 0")
+                expected = energy + (energy**2 if eflag == "yes" else 0)
+                self.assertAlmostEqual(lmp.get_thermo("pe"), expected, places=10)
+                scale = 1 + 2 * energy
+                for f0, f1 in zip(force, forces()):
+                    self.assertAlmostEqual(f1, scale * f0, places=10)
+                for p, p0 in zip(components, pressure):
+                    expected = scale * p0 if vflag == "yes" else p0
+                    self.assertAlmostEqual(lmp.get_thermo(p), expected, places=10)
+            lmp.command("unfix b")
+
     def testFile(self):
         """Test reading commands from a file"""
         natoms = self.lmp.get_natoms()

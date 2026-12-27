@@ -624,7 +624,7 @@ struct AtomVecEllipsoidKokkos_UnpackBorderBonus {
 void AtomVecEllipsoidKokkos::unpack_border_bonus_kokkos(const int &n, const int &first,
                                                         const DAT::tdual_double_2d_lr &buf,
                                                         ExecutionSpace space, int vel_flag) {
-  while (first+n >= nmax) grow(0);
+  grow_for_receive(static_cast<bigint>(first) + n);
   while (n+nlocal_bonus+nghost_bonus >= nmax_bonus) grow_bonus();
 
   atomKK->sync(space,datamask_bonus);
