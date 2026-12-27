@@ -188,6 +188,13 @@ Furthermore, any history dependent bias potentials that were
 accumulated in previous calculations will be read in when the RESTART
 command is included in the PLUMED input.
 
+When PLUMED requests the physical potential energy, the input excludes
+this fix's own bias.  The *pe* and *press* keywords of
+:doc:`fix_modify <fix_modify>` select existing computes for this input.
+Use a potential energy compute and a pressure compute with the virial
+contribution only (no kinetic term).  The computes remain available after
+replacing them or removing the fix.
+
 The :doc:`fix_modify <fix_modify>` *energy* option is supported by
 this fix to add the energy change from the biasing force added by
 PLUMED to the global potential energy of the system as part of

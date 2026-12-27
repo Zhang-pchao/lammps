@@ -23,6 +23,8 @@ FixStyle(plumed,FixPlumed);
 #include "fix.h"
 #include "pimd_bias_interface.h"
 
+#include <string>
+
 // forward declaration
 namespace PLMD {
 class Plumed;
@@ -76,7 +78,8 @@ class FixPlumed : public Fix {
   int plumedStopCondition = 0;
   int plumedNeedsEnergy;     // Flag to trigger calculation of the
                              // energy and virial
-  char *id_pe, *id_press;    // ID for potential energy and pressure compute
+  std::string id_pe, id_press;
+  bool owns_pe = false, owns_press = false;
   char *id_pimd;             // ID for the coupled PIMD integrator
 
   void check_path_integral_compatibility();
