@@ -59,7 +59,10 @@ class FixPlumed : public Fix {
   int plumedNeedsEnergy;     // Flag to trigger calculation of the
                              // energy and virial
   int plumedStopCondition;   // early stop flag, PLUMED keeps a pointer to it
-  char *id_pe, *id_press;    // ID for potential energy and pressure compute
+  std::string id_pe, id_press;
+  bool owns_pe = false, owns_press = false;
+
+  void update_atom_data();
 };
 
 };    // namespace LAMMPS_NS

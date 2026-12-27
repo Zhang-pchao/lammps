@@ -19,6 +19,7 @@
 #include "fix_plumed.h"
 
 #include "atom.h"
+#include "atom_masks.h"
 #include "comm.h"
 #include "compute.h"
 #include "domain.h"
@@ -33,6 +34,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <exception>
 
 #include "plumed/wrapper/Plumed.h"
 
@@ -48,9 +50,13 @@ using namespace LAMMPS_NS;
 using namespace FixConst;
 
 FixPlumed::FixPlumed(LAMMPS *lmp, int narg, char **arg) :
-    Fix(lmp, narg, arg), p(nullptr), nlocal(0), gatindex(nullptr), masses(nullptr),
-    charges(nullptr), id_pe(nullptr), id_press(nullptr)
+    Fix(lmp, narg, arg), p(nullptr), nlocal(-1), gatindex(nullptr), masses(nullptr),
+    charges(nullptr), bias(0.0)
 {
+
+  // PLUMED reads local atom data and adds its bias to the existing forces.
+  datamask_read = X_MASK | F_MASK | TAG_MASK | TYPE_MASK | MASS_MASK | RMASS_MASK | Q_MASK;
+  datamask_modify = F_MASK;
 
   if (!atom->tag_enable) error->all(FLERR, "Fix plumed requires atom tags");
 
@@ -69,10 +75,10 @@ FixPlumed::FixPlumed(LAMMPS *lmp, int narg, char **arg) :
 
   int api_version = 0;
   p->cmd("getApiVersion", &api_version);
-  if ((api_version < 5) || (api_version > 11))
+  if ((api_version < 5) || (api_version > 15))
     error->all(FLERR,
                "Incompatible API version for PLUMED in fix plumed. "
-               "Only Plumed 2.4.x, 2.5.x, 2.6.x, 2.7.x, 2.8.x, 2.9.x, 2.10.x are tested and supported.");
+               "This evaluation build accepts PLUMED command API versions 5 through 15.");
 
 #if !defined(MPI_STUBS)
   // If the -partition option is activated then enable
@@ -210,15 +216,12 @@ FixPlumed::FixPlumed(LAMMPS *lmp, int narg, char **arg) :
 
   p->cmd("init");
 
-  // Define compute to calculate potential energy
-
-  id_pe = utils::strdup("plmd_pe");
-  c_pe = modify->add_compute(std::string(id_pe) + " all pe");
-
-  // Define compute to calculate pressure tensor
-
-  id_press = utils::strdup("plmd_press");
-  c_press = modify->add_compute(std::string(id_press) + " all pressure NULL virial");
+  id_pe = "plmd_pe";
+  id_press = "plmd_press";
+  c_pe = modify->add_compute(id_pe + " all pe");
+  owns_pe = true;
+  c_press = modify->add_compute(id_press + " all pressure NULL virial");
+  owns_press = true;
 
   for (const auto &fix : modify->get_fix_list()) {
     const char *const check_style = fix->style;
@@ -252,10 +255,8 @@ FixPlumed::FixPlumed(LAMMPS *lmp, int narg, char **arg) :
 FixPlumed::~FixPlumed()
 {
   delete p;
-  modify->delete_compute(id_pe);
-  modify->delete_compute(id_press);
-  delete[] id_pe;
-  delete[] id_press;
+  if (owns_pe) modify->delete_compute(id_pe);
+  if (owns_press) modify->delete_compute(id_press);
   delete[] masses;
   delete[] charges;
   delete[] gatindex;
@@ -325,30 +326,25 @@ void FixPlumed::min_setup(int vflag)
   post_force(vflag);
 }
 
-void FixPlumed::post_force(int /* vflag */)
+void FixPlumed::update_atom_data()
 {
-
   int update_gatindex = 0;
 
   if (natoms != int(atom->natoms))
     error->all(FLERR, "Fix plumed does not support simulations with varying numbers of atoms");
 
-  // Try to find out if the domain decomposition has been updated:
-
   if (nlocal != atom->nlocal) {
-
     delete[] charges;
     delete[] masses;
     delete[] gatindex;
 
     nlocal = atom->nlocal;
-    gatindex = new int[nlocal];
-    masses = new double[nlocal];
-    charges = new double[nlocal];
+    const int local_capacity = nlocal > 0 ? nlocal : 1;
+    gatindex = new int[local_capacity];
+    masses = new double[local_capacity];
+    charges = new double[local_capacity];
     update_gatindex = 1;
-
   } else {
-
     for (int i = 0; i < nlocal; i++) {
       if (gatindex[i] != atom->tag[i] - 1) {
         update_gatindex = 1;
@@ -358,26 +354,33 @@ void FixPlumed::post_force(int /* vflag */)
   }
   MPI_Allreduce(MPI_IN_PLACE, &update_gatindex, 1, MPI_INT, MPI_SUM, world);
 
-  // In case it has been updated, rebuild the local mass/charges array
-  // and tell plumed about the change:
-
   if (update_gatindex) {
     for (int i = 0; i < nlocal; i++) gatindex[i] = atom->tag[i] - 1;
-    // Get masses
     if (atom->rmass_flag) {
       for (int i = 0; i < nlocal; i++) masses[i] = atom->rmass[i];
     } else {
       for (int i = 0; i < nlocal; i++) masses[i] = atom->mass[atom->type[i]];
     }
-    // Get charges
     if (atom->q_flag) {
       for (int i = 0; i < nlocal; i++) charges[i] = atom->q[i];
     } else {
       for (int i = 0; i < nlocal; i++) charges[i] = 0.0;
     }
-    p->cmd("setAtomsNlocal", &nlocal);
-    p->cmd("setAtomsGatindex", gatindex);
+    try {
+      p->cmd("setAtomsNlocal", &nlocal);
+      p->cmd("setAtomsGatindex", gatindex);
+    } catch (const std::exception &exception) {
+      error->universe_one(FLERR,
+                          fmt::format("Could not update PLUMED atom data: {}", exception.what()));
+    }
   }
+}
+
+/* ---------------------------------------------------------------------- */
+
+void FixPlumed::post_force(int /* vflag */)
+{
+  update_atom_data();
 
   // set up local virial/box. plumed uses full 3x3 matrices
   double plmd_virial[3][3];
@@ -393,10 +396,9 @@ void FixPlumed::post_force(int /* vflag */)
   box[2][0] = domain->h[4];
   box[1][0] = domain->h[5];
 
-  // Make initial of virial of this fix zero
-  // The following line is very important, otherwise
-  // the compute pressure will include
-  for (int i = 0; i < 6; ++i) virial[i] = 0.;
+  // The physical input must exclude this fix's previous energy and virial.
+  bias = 0.0;
+  for (double &value : virial) value = 0.0;
 
   // local variable with timestep:
   if (update->ntimestep > MAXSMALLINT)
@@ -412,7 +414,6 @@ void FixPlumed::post_force(int /* vflag */)
   p->cmd("setForces", &atom->f[0][0]);
   p->cmd("setMasses", &masses[0]);
   p->cmd("setCharges", &charges[0]);
-  p->cmd("getBias", &bias);
 
   // Pass virial to plumed
   // If energy is needed plmd_virial is equal to LAMMPS' virial
@@ -426,7 +427,8 @@ void FixPlumed::post_force(int /* vflag */)
   p->cmd("isEnergyNeeded", &plumedNeedsEnergy);
 
   // Pass potential energy and virial if needed
-  double *virial_lmp;
+  double pot_energy = 0.0;
+  double virial_lmp[6];
   if (plumedNeedsEnergy) {
     // Error if tail corrections are included
     if (force->pair && force->pair->tail_flag && comm->me == 0)
@@ -436,8 +438,9 @@ void FixPlumed::post_force(int /* vflag */)
                      " Remove the tail corrections by removing the"
                      " command: pair_modify tail yes");
 
+    atom->sync_host_arrays(ALL_MASK);
+
     // compute the potential energy
-    double pot_energy = 0.;
     c_pe->compute_scalar();
     pot_energy = c_pe->scalar;
 
@@ -448,17 +451,10 @@ void FixPlumed::post_force(int /* vflag */)
 
     // Compute pressure due to the virial (no kinetic energy term!)
     c_press->compute_vector();
-    virial_lmp = c_press->vector;
+    atom->modified_host_arrays(ALL_MASK);
 
-    // Check if pressure is finite
-    if (!std::isfinite(virial_lmp[0]) || !std::isfinite(virial_lmp[1]) ||
-        !std::isfinite(virial_lmp[2]) || !std::isfinite(virial_lmp[3]) ||
-        !std::isfinite(virial_lmp[4]) || !std::isfinite(virial_lmp[5]))
-      error->all(FLERR, "Non-numeric virial - Plumed cannot work with that");
-
-    // Convert pressure to virial per number of MPI processes
-    // From now on all virials are divided by the number of MPI processes
-
+    // Convert a private copy. The compute vector is shared and stored in pressure units.
+    const double *pressure = c_press->vector;
     double nktv2p = force->nktv2p;
     double inv_volume;
     if (domain->dimension == 3) {
@@ -466,7 +462,11 @@ void FixPlumed::post_force(int /* vflag */)
     } else {
       inv_volume = 1.0 / (domain->xprd * domain->yprd);
     }
-    for (int i = 0; i < 6; i++) virial_lmp[i] /= (inv_volume * nktv2p * comm->nprocs);
+    for (int i = 0; i < 6; i++) {
+      if (!std::isfinite(pressure[i]))
+        error->all(FLERR, "Non-numeric virial - Plumed cannot work with that");
+      virial_lmp[i] = pressure[i] / (inv_volume * nktv2p * comm->nprocs);
+    }
     // Convert virial from lammps to plumed representation
     plmd_virial[0][0] = -virial_lmp[0];
     plmd_virial[1][1] = -virial_lmp[1];
@@ -477,6 +477,7 @@ void FixPlumed::post_force(int /* vflag */)
   }
   // do the real calculation:
   p->cmd("performCalc");
+  p->cmd("getBias", &bias);
 
   if (plumedStopCondition) timer->force_timeout();
 
@@ -493,6 +494,11 @@ void FixPlumed::post_force(int /* vflag */)
     virial[3] = -plmd_virial[0][1] - virial_lmp[3];
     virial[4] = -plmd_virial[0][2] - virial_lmp[4];
     virial[5] = -plmd_virial[1][2] - virial_lmp[5];
+
+    // Later consumers on this step must see the newly computed bias contribution.
+    c_pe->invoked_scalar = c_press->invoked_vector = -1;
+    c_pe->invoked_flag &= ~Compute::INVOKED_SCALAR;
+    c_press->invoked_flag &= ~Compute::INVOKED_VECTOR;
   } else {
     virial[0] = -plmd_virial[0][0];
     virial[1] = -plmd_virial[1][1];
@@ -509,6 +515,8 @@ void FixPlumed::post_force(int /* vflag */)
   c_pe->addstep(update->ntimestep + 1);
   c_press->addstep(update->ntimestep + 1);
 }
+
+/* ---------------------------------------------------------------------- */
 
 void FixPlumed::post_force_respa(int vflag, int ilevel, int /* iloop */)
 {
@@ -532,37 +540,29 @@ double FixPlumed::compute_scalar()
 
 int FixPlumed::modify_param(int narg, char **arg)
 {
-  if (strcmp(arg[0], "pe") == 0) {
-    if (narg < 2) error->all(FLERR, "Fix_modify pe requires an argument");
-    modify->delete_compute(id_pe);
-    delete[] id_pe;
-    id_pe = utils::strdup(arg[1]);
+  const bool pe = strcmp(arg[0], "pe") == 0;
+  if (pe || strcmp(arg[0], "press") == 0) {
+    if (narg < 2) error->all(FLERR, "Fix_modify {} requires an argument", arg[0]);
+    auto *replacement = modify->get_compute_by_id(arg[1]);
+    if (!replacement) error->all(FLERR, "Could not find fix_modify compute ID {}", arg[1]);
+    if (pe && !replacement->peflag)
+      error->all(FLERR, "Fix_modify compute pe ID {} does not compute potential energy", arg[1]);
+    if (!pe && !replacement->pressflag)
+      error->all(FLERR, "Fix_modify compute pressure ID {} does not compute pressure", arg[1]);
+    if (replacement->igroup != 0 && comm->me == 0)
+      error->warning(FLERR, "Compute {} for fix PLUMED is not for group all", arg[1]);
 
-    c_pe = modify->get_compute_by_id(id_pe);
-    if (!c_pe) error->all(FLERR, "Could not find fix_modify potential energy ID {}", id_pe);
-
-    if (c_pe->peflag == 0)
-      error->all(FLERR, "Fix_modify compute pe ID {} does not compute potential energy", id_pe);
-    if (c_pe->igroup != 0 && comm->me == 0)
-      error->warning(FLERR, "Potential energy compute {} for fix PLUMED is not for group all",
-                     id_pe);
-
-    return 2;
-
-  } else if (strcmp(arg[0], "press") == 0) {
-    if (narg < 2) error->all(FLERR, "Fix_modify press requires an argument");
-    modify->delete_compute(id_press);
-    delete[] id_press;
-    id_press = utils::strdup(arg[1]);
-
-    c_press = modify->get_compute_by_id(id_press);
-    if (!c_press) error->all(FLERR, "Could not find fix_modify compute pressure ID {}", id_press);
-
-    if (c_press->pressflag == 0)
-      error->all(FLERR, "Fix_modify compute pressure ID {} does not compute pressure", id_press);
-    if (c_press->igroup != 0 && comm->me == 0)
-      error->warning(FLERR, "Virial for fix PLUMED is not for group all");
-
+    auto &name = pe ? id_pe : id_press;
+    auto &owned = pe ? owns_pe : owns_press;
+    if (name != arg[1]) {
+      if (owned) modify->delete_compute(name);
+      owned = false;
+      name = arg[1];
+    }
+    if (pe)
+      c_pe = replacement;
+    else
+      c_press = replacement;
     return 2;
   }
   return 0;
