@@ -19,6 +19,7 @@ chain                  create a data file of bead-spring chains
 coding_standard        python scripts to detect and fix some LAMMPS conventions
 colvars                post-process output of the fix colvars command
 createatoms            generate lattices of atoms within a geometry
+cuda_mps               optional single-GPU Slurm launcher for CUDA MPS
 drude                  create Drude core/electron atom pairs in a data file
 eam_database           one tool to generate EAM alloy potential files
 eam_generate           2nd tool to generate EAM alloy potential files
